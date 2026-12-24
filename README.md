@@ -51,6 +51,41 @@
 显示/隐藏复习、立即同步、设置…、开机自启、退出。设置中还可选择牌组、失焦自动隐藏、
 显示顶栏、同步间隔（分钟）、全局热键、记住密码（Windows DPAPI 加密，仅当前用户可解密）。
 
+## 终端 CLI / TUI 背单词
+
+除了系统托盘弹窗，也可以直接在终端里背单词，**复用完全相同的 AnkiWeb 登录凭证（DPAPI）、配置文件与本地词库**（无额外第三方依赖，纯标准库 ANSI TUI）：
+
+```powershell
+python cli.py                       # 启动全屏终端 TUI 背单词
+python -m anki_tray tui             # 同上（等价命令：review / cli）
+python cli.py -d "牌组名"           # 临时指定牌组复习
+python cli.py --no-audio            # 静音启动
+python cli.py --no-sync             # 离线模式（不自动同步）
+python cli.py --plain               # 逐行纯文本 CLI 模式（非全屏）
+
+python cli.py login                 # 在终端登录 AnkiWeb（支持 DPAPI 记住密码）并同步
+python cli.py decks                 # 查看所有牌组
+python cli.py decks --select "牌组" # 切换并保存默认牌组
+python cli.py sync                  # 手动同步（加 --wait-media 等待媒体同步完成）
+python cli.py status                # 查看登录状态、当前牌组与今日待复习数量
+```
+
+### TUI 快捷键
+
+| 按键 | 作用 |
+|---|---|
+| `空格` | 显示答案（翻面）；显示答案后再按空格 = 良好（3）；完成后重新检查 |
+| `1` / `2` / `3` / `4` | 重来 / 困难 / 良好 / 简单 |
+| `R` / `M` | 重播音频 / 静音开关 |
+| `↑` `↓` / `j` `k` / `PgUp` `PgDn` | 滚动长卡片内容 |
+| `D` | 弹出牌组选择器即时切换牌组（全量同步冲突时：从云端下载） |
+| `U` | 全量同步冲突时：上传本地覆盖云端 |
+| `S` / `L` | 立即同步 AnkiWeb / 登录或切换账号 |
+| `?` / `H` | 显示快捷键帮助 |
+| `Q` / `Esc` / `Ctrl+C` | 保存并同步后退出 |
+
+> 注意：Anki 集合数据库同一时刻只能由一个进程打开；如果托盘版刚刚打开过词库尚未空闲释放，请先退出托盘程序或等待空闲关闭后再启动终端版。
+
 ## 数据位置
 
 | 内容 | 路径 |

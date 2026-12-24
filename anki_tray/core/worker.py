@@ -31,6 +31,9 @@ class CoreWorker(threading.Thread):
         collection_path: str,
         emit: Callable[[AppState], None],
         clock: Callable[[], float] = time.monotonic,
+        auto_sync: bool = True,
+        deck_override: str | None = None,
+        request_tray_release: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__(name="AnkiCore", daemon=True)
         self.cfg = config
@@ -39,6 +42,8 @@ class CoreWorker(threading.Thread):
         self.sync = SyncService(self.adapter)
         self._emit_cb = emit
         self._clock = clock
+        self._auto_sync = bool(auto_sync)
+        self._request_tray_release = request_tray_release
         self._q: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
 
         self._visible = False
@@ -48,10 +53,11 @@ class CoreWorker(threading.Thread):
         self._last_sync: float | None = None
         self._last_sync_attempt: float | None = None
         self._sync_busy = False
-        self._sync_status = "未同步"
+        self._sync_status = "未同步" if self._auto_sync else "离线模式（未开启自动同步）"
         self._decks: tuple[str, ...] = ()
         self._media_active = False
         self._media_progress = ""
+        self._deck_override: str | None = (deck_override or "").strip() or None
 
         # UI phase override (loading/login/fullsync/error); None = session phase
         self._ui_phase: str | None = None
@@ -118,6 +124,8 @@ class CoreWorker(threading.Thread):
         )
 
     def _sync_due(self) -> bool:
+        if not self._auto_sync:
+            return False
         if self._media_active:
             return False
         can_auto_login = bool(self.cfg.username and self.cfg.get_password())
@@ -293,6 +301,42 @@ class CoreWorker(threading.Thread):
             return
         self._do_sync(interactive=False, io_timeout=10)
 
+    def _desired_deck_name(self) -> str:
+        if self._deck_override is not None:
+            return self._deck_override
+        return self.cfg.deck_name
+
+    @staticmethod
+    def _is_db_locked_error(exc: BaseException) -> bool:
+        err_lower = str(exc).lower()
+        return (
+            "already open" in err_lower
+            or "database is locked" in err_lower
+            or "db locked" in err_lower
+        )
+
+    def _open_adapter_with_retry(self) -> None:
+        try:
+            self.adapter.open()
+            return
+        except Exception as exc:
+            if not (self._is_db_locked_error(exc) and self._request_tray_release):
+                raise
+            if not self._request_tray_release():
+                raise
+            # Tray app received release request; wait briefly for SQLite lock to clear.
+            last_exc: BaseException = exc
+            for _ in range(30):
+                time.sleep(0.15)
+                try:
+                    self.adapter.open()
+                    return
+                except Exception as retry_exc:
+                    last_exc = retry_exc
+                    if not self._is_db_locked_error(retry_exc):
+                        raise
+            raise last_exc
+
     # ------------------------------------------------------------- collection
     def _ensure_open(self, loading_message: str = "正在打开词库…") -> bool:
         if self.adapter.is_open:
@@ -300,16 +344,24 @@ class CoreWorker(threading.Thread):
         self._set_ui("loading", loading_message)
         self._emit()
         try:
-            self.adapter.open()
+            self._open_adapter_with_retry()
         except Exception as exc:
             logger.exception("opening collection failed")
-            self._set_ui("error", f"无法打开词库：{exc}")
+            if self._is_db_locked_error(exc):
+                msg = (
+                    "无法打开词库：词库已被占用（可能是托盘版 AnkiTray 或其他终端实例正在使用）。\n"
+                    "请先关闭另一实例或等待托盘程序空闲释放后重试。"
+                )
+            else:
+                msg = f"无法打开词库：{exc}"
+            self._set_ui("error", msg)
             self._emit()
             return False
         try:
             self._refresh_decks()
-            if self.cfg.deck_name:
-                if not self.adapter.select_deck(self.cfg.deck_name):
+            target_deck = self._desired_deck_name()
+            if target_deck:
+                if not self.adapter.select_deck(target_deck):
                     logger.info("configured deck not found, using collection default")
             if not self._visible and self._hidden_at is None:
                 self._hidden_at = self._clock()
@@ -342,7 +394,8 @@ class CoreWorker(threading.Thread):
                 return
             self._emit()
             if (
-                self._dirty
+                self._auto_sync
+                and self._dirty
                 and self._has_auth()
                 and not self._auth_failed
                 and not self._media_active
@@ -389,8 +442,8 @@ class CoreWorker(threading.Thread):
             if outcome == "auth":
                 self._auth_failed = True
                 self._sync_status = "登录已过期，请重新登录"
-            if self.adapter.is_open and self.cfg.deck_name:
-                self.adapter.select_deck(self.cfg.deck_name)
+            if self.adapter.is_open and self._desired_deck_name():
+                self.adapter.select_deck(self._desired_deck_name())
 
         self._after_next_or_finish()
 
@@ -398,12 +451,40 @@ class CoreWorker(threading.Thread):
         self._visible = False
         self._hidden_at = self._clock()
         if (
-            self.adapter.is_open
+            self._auto_sync
+            and self.adapter.is_open
             and self._dirty
             and not self._auth_failed
             and not self._media_active
         ):
             self._sync_quiet()
+
+    def _cmd_release_collection(self) -> None:
+        """Close the collection immediately (e.g. requested by CLI/TUI)."""
+        self._visible = False
+        self._hidden_at = self._clock()
+        if not self.adapter.is_open:
+            return
+        logger.info("releasing collection on external request")
+        try:
+            if self._media_active:
+                self.adapter.abort_media_sync()
+                self._media_active = False
+                self._media_progress = ""
+            elif (
+                self._auto_sync
+                and self._dirty
+                and self._has_auth()
+                and not self._auth_failed
+            ):
+                self._do_sync(interactive=False, io_timeout=5)
+            self.adapter.close()
+        except Exception:
+            logger.exception("release_collection failed")
+        self.session.reset()
+        self._decks = ()
+        self._clear_ui()
+        self._emit(include_audio=False)
 
     def _cmd_reveal(self) -> None:
         if self._ui_phase is not None:
@@ -438,7 +519,8 @@ class CoreWorker(threading.Thread):
         if state.phase == "finished":
             self._emit()
             if (
-                self._has_auth()
+                self._auto_sync
+                and self._has_auth()
                 and not self._auth_failed
                 and not self._media_active
             ):
@@ -506,8 +588,8 @@ class CoreWorker(threading.Thread):
             self._auth_failed = False
             self._sync_status = f"已同步 {datetime.now().strftime('%H:%M')}"
             self._refresh_decks()
-            if self.cfg.deck_name:
-                self.adapter.select_deck(self.cfg.deck_name)
+            if self._desired_deck_name():
+                self.adapter.select_deck(self._desired_deck_name())
             self.session.reset()
             self._refresh_media_status()
             if self._visible:
@@ -589,8 +671,8 @@ class CoreWorker(threading.Thread):
         if outcome == "fullsync_required":
             return
         if outcome == "ok":
-            if self.cfg.deck_name:
-                self.adapter.select_deck(self.cfg.deck_name)
+            if self._desired_deck_name():
+                self.adapter.select_deck(self._desired_deck_name())
             self._refresh_decks()
         self.session.reset()
         if self._visible:
@@ -695,6 +777,33 @@ class CoreWorker(threading.Thread):
         self._refresh_decks()
         self._emit(include_audio=False)
 
+    def _cmd_select_deck(self, deck_name: str = "", persist: bool = True) -> None:
+        name = (deck_name or "").strip()
+        if not name:
+            return
+        if persist:
+            self._deck_override = None
+            if name != self.cfg.deck_name:
+                self.cfg.deck_name = name
+                self.cfg.save()
+        else:
+            self._deck_override = name
+        self.session.reset()
+        if not self.adapter.is_open:
+            if not self._ensure_open():
+                return
+        self._refresh_decks()
+        if not self.adapter.select_deck(name):
+            logger.warning("requested deck not found: %s", name)
+            self._set_ui("error", f"未找到牌组：{name}")
+            self._emit(include_audio=False)
+            return
+        if self._visible:
+            self._after_next_or_finish()
+        else:
+            self._clear_ui()
+            self._emit(include_audio=False)
+
     # ------------------------------------------------------------- loop
     def _on_tick(self) -> None:
         if not self.adapter.is_open:
@@ -706,7 +815,8 @@ class CoreWorker(threading.Thread):
         if self._hidden_at is None or self._visible:
             return
         if (
-            self._dirty
+            self._auto_sync
+            and self._dirty
             and self._has_auth()
             and not self._auth_failed
             and not self._sync_busy
@@ -745,7 +855,12 @@ class CoreWorker(threading.Thread):
                         "media sync still active on quit; aborting (resumes next launch)"
                     )
                     self.adapter.abort_media_sync()
-                elif self._dirty and self._has_auth() and not self._auth_failed:
+                elif (
+                    self._auto_sync
+                    and self._dirty
+                    and self._has_auth()
+                    and not self._auth_failed
+                ):
                     self._do_sync(interactive=False, io_timeout=5)
                 self.adapter.close()
         except Exception:

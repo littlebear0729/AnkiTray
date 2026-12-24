@@ -321,3 +321,75 @@ def test_auto_relogin_not_possible_without_saved_password(tmp_path):
     assert states[-1].phase == "question"
     assert calls["sync"] == 1
     worker._handle_quit()
+
+
+def test_release_collection_frees_lock_for_cli_retry(tmp_path):
+    from anki_tray.core.anki_adapter import AnkiAdapter
+
+    col_path = seed_collection(tmp_path, count=1)
+    states1 = []
+    worker1 = CoreWorker(Config(), col_path, states1.append, FakeClock())
+    worker1._cmd_show()
+    assert worker1.adapter.is_open
+
+    # A second worker trying to open the same collection succeeds once its
+    # request_tray_release callback triggers worker1._cmd_release_collection().
+    released = []
+
+    def fake_release():
+        released.append(True)
+        worker1._cmd_release_collection()
+        return True
+
+    states2 = []
+    worker2 = CoreWorker(
+        Config(),
+        col_path,
+        states2.append,
+        FakeClock(),
+        auto_sync=False,
+        request_tray_release=fake_release,
+    )
+    worker2._cmd_show()
+    assert released == [True]
+    assert not worker1.adapter.is_open
+    assert worker2.adapter.is_open
+    assert states2[-1].phase == "question"
+
+    worker2._handle_quit()
+    worker1._handle_quit()
+
+
+def test_taskbar_created_message_readds_tray_icon():
+    from anki_tray.app import AnkiTrayApp, WM_APP_RELEASE
+
+    class DummyTray:
+        def __init__(self):
+            self.add_calls = 0
+
+        def add(self):
+            self.add_calls += 1
+            return True
+
+    app = AnkiTrayApp.__new__(AnkiTrayApp)
+    app._quitting = False
+    app._tray = DummyTray()
+    app._popup = None
+    app._worker = None
+    app._wm_taskbar_created = 0xC123
+
+    res = app._hidden_message(0, 0xC123, 0, 0)
+    assert res == 0
+    assert app._tray.add_calls == 1
+
+    # WM_APP_RELEASE submits release_collection without crashing
+    submitted = []
+
+    class DummyWorker:
+        def submit(self, name, **kw):
+            submitted.append((name, kw))
+
+    app._worker = DummyWorker()
+    res = app._hidden_message(0, WM_APP_RELEASE, 0, 0)
+    assert res == 0
+    assert submitted == [("release_collection", {})]

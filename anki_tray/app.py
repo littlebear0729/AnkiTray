@@ -28,6 +28,7 @@ MUTEX_NAME = "Local\\AnkiTray.SingleInstance"
 WM_APP_TRAY = api.WM_APP + 1
 WM_APP_STATE = api.WM_APP + 2
 WM_APP_SHOW = api.WM_APP + 3
+WM_APP_RELEASE = api.WM_APP + 4
 
 MENU_TOGGLE = 1
 MENU_SYNC = 2
@@ -51,6 +52,7 @@ class AnkiTrayApp:
         self._quitting = False
         self._mutex = None
         self._hidden_hwnd = 0
+        self._wm_taskbar_created = 0
         self._states: collections.deque[AppState] = collections.deque()
         self._states_lock = threading.Lock()
         self._latest_state = AppState()
@@ -68,6 +70,9 @@ class AnkiTrayApp:
             return
 
         window.enable_dpi_awareness()
+        self._wm_taskbar_created = int(
+            api.RegisterWindowMessageW("TaskbarCreated") or 0
+        )
         self._create_hidden_window()
         self._audio = AudioPlayer()
         self._popup = ReviewPopup(
@@ -175,8 +180,16 @@ class AnkiTrayApp:
         if msg == WM_APP_SHOW:
             self.show_popup()
             return 0
+        if msg == WM_APP_RELEASE:
+            self._release_collection()
+            return 0
         if msg == WM_APP_STATE:
             self._drain_states()
+            return 0
+        if self._wm_taskbar_created and msg == self._wm_taskbar_created:
+            if self._tray and not self._quitting:
+                ok = self._tray.add()
+                logger.info("TaskbarCreated received; re-added tray icon (ok=%s)", ok)
             return 0
         if msg == api.WM_CLOSE:
             self._request_quit()
@@ -244,6 +257,15 @@ class AnkiTrayApp:
         self._popup.hide_window()
         self._save_popup_position()
         self._submit("hide")
+
+    def _release_collection(self) -> None:
+        """Close the Anki collection on request (e.g. from CLI/TUI) while staying in tray."""
+        if self._quitting:
+            return
+        if self._popup and self._popup.is_visible():
+            self._popup.hide_window()
+            self._save_popup_position()
+        self._submit("release_collection")
 
     def _save_popup_position(self) -> None:
         if not self._popup or not self._popup.hwnd:
